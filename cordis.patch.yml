@@ -1,0 +1,6 @@
+# dsh-local-llm 自注册入口。
+# 配置默认从 $DSH_HOME/local-llm/config.json 读取，一般不需要改这里；
+# 需要覆盖时在 profile 的 cordis.patch.yml 给这条 entry 加 config。
+- insert:
+    - id: local-llm
+      name: '@kittensleepwalk/dsh-local-llm'
