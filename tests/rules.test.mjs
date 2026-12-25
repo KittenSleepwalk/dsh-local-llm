@@ -5,8 +5,9 @@ import assert from 'node:assert/strict'
 
 import { DEFAULT_CONFIG, idleTimeoutMs, mergeConfig, modelBudgetMb, modelById } from '../lib/config.js'
 import { describeProcess, judgeFits } from '../lib/gpu.js'
+import { TEST_MODEL, testConfig } from './fixtures.mjs'
 
-const config = mergeConfig(DEFAULT_CONFIG, {})
+const config = testConfig()
 
 function sample(overrides = {}) {
   return {
@@ -20,7 +21,7 @@ function sample(overrides = {}) {
   }
 }
 
-test('显存充足时允许加载主模型', () => {
+test('显存充足时允许加载模型', () => {
   const verdict = judgeFits(sample(), 5900, config, { selfPids: [] })
   assert.equal(verdict.ok, true)
   assert.equal(verdict.requiredMb, 5900 + config.gpu.safetyMb)
@@ -104,13 +105,14 @@ test('空闲卸载时长随模型体积增长，且有上下限', () => {
 })
 
 test('配置深合并：模型按 id 覆盖，其余字段保留', () => {
-  const merged = mergeConfig(DEFAULT_CONFIG, {
-    models: [{ id: 'spark-4b-q5km', vramMb: 7000 }],
+  const merged = mergeConfig(testConfig(), {
+    models: [{ id: TEST_MODEL.id, vramMb: 7000 }],
     idle: { baseMs: 5000 }
   })
-  assert.equal(modelById(merged, 'spark-4b-q5km').vramMb, 7000)
-  assert.equal(modelById(merged, 'spark-4b-q5km').ctx, DEFAULT_CONFIG.models[0].ctx)
-  assert.equal(merged.models.length, DEFAULT_CONFIG.models.length)
+  assert.equal(modelById(merged, TEST_MODEL.id).vramMb, 7000)
+  assert.equal(modelById(merged, TEST_MODEL.id).ctx, TEST_MODEL.ctx)
+  // 默认没有内置模型，只给了这一个 → 合并后仍只有一个
+  assert.equal(merged.models.length, 1)
   assert.equal(merged.idle.baseMs, 5000)
   assert.equal(merged.idle.maxMs, DEFAULT_CONFIG.idle.maxMs)
 })

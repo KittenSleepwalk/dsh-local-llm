@@ -4,8 +4,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 
-import { DEFAULT_CONFIG, mergeConfig } from '../lib/config.js'
 import { startBrokerServer } from '../lib/api.js'
+import { TEST_MODEL, testConfig } from './fixtures.mjs'
 
 async function listen(server, port = 0) {
   await new Promise((resolve) => server.listen(port, '127.0.0.1', resolve))
@@ -28,20 +28,21 @@ test('broker HTTP：健康检查、模型清单、状态、卸载与代理', asy
     res.end()
   })
   const upstreamPort = await listen(upstream)
-  const config = mergeConfig(DEFAULT_CONFIG, { broker: { port: 18933 } })
+  const config = testConfig({ broker: { port: 18933 } })
 
   let unloaded = 0
   const broker = {
-    server: { model: config.models[0], status: 'ready', baseUrl: `http://127.0.0.1:${upstreamPort}` },
+    server: { model: TEST_MODEL, status: 'ready', baseUrl: `http://127.0.0.1:${upstreamPort}` },
     status: () => ({
       enabled: true,
-      server: { status: 'ready', modelId: config.models[0].id, pid: 123 },
+      server: { status: 'ready', modelId: TEST_MODEL.id, pid: 123 },
       active: 0,
       queued: 0,
       drawing: false,
       stats: {}
     }),
-    ensureForRequest: async (id) => (id === 'bad' ? { error: { code: 'LOCAL_LLM_VRAM_LOW', message: '不够' } } : { model: config.models[0] }),
+    ensureForRequest: async (id) => (id === 'bad' ? { error: { code: 'LOCAL_LLM_VRAM_LOW', message: '不够' } } : { model: TEST_MODEL }),
+    startService: async (id) => (id === 'bad' ? { error: { code: 'LOCAL_LLM_VRAM_LOW', message: '不够' } } : { model: TEST_MODEL }),
     acquire: async () => () => {},
     unloadNow: async () => {
       unloaded += 1
@@ -54,7 +55,7 @@ test('broker HTTP：健康检查、模型清单、状态、卸载与代理', asy
   try {
     const health = await (await fetch(`${base}/health`)).json()
     assert.equal(health.ok, true)
-    assert.equal(health.model, config.models[0].id)
+    assert.equal(health.model, TEST_MODEL.id)
 
     const models = await (await fetch(`${base}/v1/models`)).json()
     assert.equal(models.object, 'list')
@@ -78,10 +79,10 @@ test('broker HTTP：健康检查、模型清单、状态、卸载与代理', asy
     const stream = await fetch(`${base}/v1/chat/completions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: config.models[0].id, messages: [{ role: 'user', content: 'hi' }] })
+      body: JSON.stringify({ model: TEST_MODEL.id, messages: [{ role: 'user', content: 'hi' }] })
     })
     const text = await stream.text()
-    assert.match(text, new RegExp(`model=${config.models[0].id}`))
+    assert.match(text, new RegExp(`model=${TEST_MODEL.id}`))
   } finally {
     await new Promise((resolve) => server.close(resolve))
     await close(upstream)
@@ -91,7 +92,7 @@ test('broker HTTP：健康检查、模型清单、状态、卸载与代理', asy
 test('端口被占用时降级为 null，不抛错', async () => {
   const blocker = http.createServer()
   const port = await listen(blocker)
-  const config = mergeConfig(DEFAULT_CONFIG, { broker: { port } })
+  const config = testConfig({ broker: { port } })
   const server = await startBrokerServer(
     { server: { model: null, status: 'stopped' }, status: () => ({}), ensureForRequest: async () => ({}), acquire: async () => () => {}, unloadNow: async () => ({}) },
     config,

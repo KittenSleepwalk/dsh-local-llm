@@ -13,6 +13,8 @@ param(
   [string]$ProfileName = 'desktop',
   [string]$SourceDir = '',
   [string]$RuntimeSource = '',
+  [string]$LlamaRelease = '',
+  [switch]$Cpu,
   [switch]$SkipRuntime
 )
 
@@ -59,23 +61,36 @@ foreach ($name in @('cordis.patch.yml', 'cordis.yml', 'pnpm-lock.yaml')) {
 Write-Step "rollback copy: $backupDir"
 
 # 3) runtime: llama.cpp + models
+New-Item -ItemType Directory -Force -Path $llamaDir, $modelDir | Out-Null
 if (-not $SkipRuntime) {
   if (-not $RuntimeSource) {
+    # No sibling `backend` any more: download the official llama.cpp Windows build.
     $RuntimeSource = Join-Path (Split-Path $SourceDir -Parent) 'backend'
   }
-  if (-not (Test-Path $RuntimeSource)) {
-    Write-Warn "runtime source not found: $RuntimeSource (skip copy; put llama-server.exe under $llamaDir and GGUF under $modelDir manually)"
-  } else {
-    New-Item -ItemType Directory -Force -Path $llamaDir, $modelDir | Out-Null
+  if (Test-Path $RuntimeSource) {
     $srcLlama = Join-Path $RuntimeSource 'llama.cpp'
     $srcModels = Join-Path $RuntimeSource 'models'
     if (Test-Path $srcLlama) {
-      Write-Step 'copying llama.cpp runtime (~1.2 GB, first install only)'
+      Write-Step 'copying llama.cpp runtime from RuntimeSource'
       Copy-Item (Join-Path $srcLlama '*') $llamaDir -Recurse -Force
     }
     if (Test-Path $srcModels) {
-      Write-Step 'copying GGUF models (~3.2 GB, first install only)'
+      Write-Step 'copying GGUF models from RuntimeSource'
       Copy-Item (Join-Path $srcModels '*.gguf') $modelDir -Force
+    }
+  } else {
+    $llamaInstaller = Join-Path $SourceDir 'install-llama.ps1'
+    if (Test-Path $llamaInstaller) {
+      Write-Step 'no RuntimeSource; downloading llama.cpp from GitHub releases'
+      $installerArgs = @('-ExecutionPolicy', 'Bypass', '-File', $llamaInstaller, '-TargetDir', $llamaDir)
+      if ($LlamaRelease) { $installerArgs += @('-Release', $LlamaRelease) }
+      if ($Cpu) { $installerArgs += '-Cpu' }
+      & powershell @installerArgs
+      if ($LASTEXITCODE -ne 0) {
+        Write-Warn "llama.cpp installer exited $LASTEXITCODE; plugin install continues without a runtime"
+      }
+    } else {
+      Write-Warn "install-llama.ps1 not found; put llama-server.exe under $llamaDir manually"
     }
   }
 }

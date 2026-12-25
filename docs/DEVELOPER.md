@@ -9,9 +9,9 @@
 ## 1. 设计约束
 
 1. 全部加载判定在宿主侧用规则完成，判定路径不调用任何大语言模型。理由：判定发生在加载前，调用模型会引入二次显存竞争与不可预期的等待。
-2. broker 与 llama-server 只监听回环地址，默认端口分别为 18923 与 18924。理由：两者都没有鉴权，限制在回环地址可避免把卸载接口与推理接口暴露到网络。
+2. broker 与 llama-server 只监听回环地址，默认端口分别为 18923 与 18971。理由：两者都没有鉴权，限制在回环地址可避免把卸载接口与推理接口暴露到网络。
 3. 运行期目录由 `DSH_LOCAL_LLM_DIR` 或 `DSH_HOME/local-llm` 推导，代码内不出现绝对路径常量。理由：包要能在不同用户环境安装，写死路径会在他人机器上立即失效。
-4. 配置读取采用深合并，`models` 数组额外按 id 合并。理由：升级新增默认模型时既要补入新项，也要保留用户对既有项的修改。
+4. 配置读取采用深合并，`models` 数组额外按 id 合并。理由：插件不预置模型，清单只由用户安装/移除产生，深合并要保留用户已安装的条目，同时允许对同 id 条目做覆盖式更新。
 5. 同一时刻只驻留一个语言模型。理由：单卡显存容量限制，切换模型必须先停止旧进程再启动新进程。
 6. 并发上限取 `model.parallel`，不使用全局常量。理由：llama-server 按 `--parallel` 划分槽位，超出槽位数的请求只能排队。
 7. 空闲卸载时长随权重体积线性增长，并受上下限约束。理由：大模型重新装回的代价更高，闲置容忍度必须随之放大，同时避免无限增长导致显存长期占用。
@@ -27,19 +27,19 @@
 |---|---|---|
 | `lib/config.js` | 默认配置、路径常量、深合并、配置读写、空闲时长与预算解析。 | 不做显存采样，不启动进程。 |
 | `lib/index.js` | 插件的 apply 装配，注册 adapter、七个工具、工具执行钩子、技能、设置页 HTTP 路由、reconcile 定时器。 | 不实现判定与进程管理。 |
-| `lib/broker.js` | 加载判定、模型候选与兜底、槽位并发、空闲卸载、绘画让路与装回。 | 不解析 HTTP，不实现推理协议。 |
+| `lib/broker.js` | 加载判定（只判定本次请求的那一个模型，不换模型）、按用户指定启动服务、槽位并发、空闲卸载、绘画让路与装回。 | 不解析 HTTP，不实现推理协议。 |
 | `lib/adapter.js` | provider local 的模型清单、上下文窗口、消息转换、SSE 解析与 block 流、复核追加。 | 不决定加载哪个模型。 |
 | `lib/llama.js` | llama-server 的启动、健康检查、端口占用清理、停止与状态快照。 | 不做显存判断，不选择模型。 |
 | `lib/gpu.js` | `nvidia-smi` 采样、进程名翻译、门控判定与拒绝消息。 | 不读写模型文件。 |
 | `lib/vram.js` | 调用 `llama-fit-params.exe` 估算显存、按预算反推上下文、结果缓存。 | 不做门控判定，不启动 llama-server。 |
-| `lib/registry.js` | 模型注册、HTTP 下载、续传、字节数与 sha256 校验、取消、移除、主模型降级。 | 不负责推理与显存判定。 |
+| `lib/registry.js` | 模型注册、HTTP 下载、续传、字节数与 sha256 校验、取消、移除（允许把清单清空）。 | 不负责推理与显存判定。 |
 | `lib/api.js` | broker 常驻 HTTP 服务与插件管理面路由、HTTP 错误码映射、webServer 挂载。 | 不实现业务判定。 |
 | `lib/review.js` | 复核提示词、单轮远端调用、输出解析与格式化、远端模型清单。 | 不改写原回答，不重试失败复核。 |
 | `lib/skill.js` | 读取并剥离 `SKILL.md` 的 frontmatter，提供兜底技能文本。 | 不注册技能，注册在 `lib/index.js`。 |
-| `lib/client.js` | 设置页「本地模型 (local)」分区与会话头部按钮，只走宿主 HTTP。 | 不做显存判断，不直接调用 LLM。 |
+| `lib/client.js` | 设置页「本地语言模型」分区与会话头部按钮，只走宿主 HTTP。 | 不做显存判断，不直接调用 LLM。 |
 | `tools/stop-llama.ps1` | 按端口找到并停止残留的 llama-server 进程。 | 不改配置文件。 |
 
-安装与卸载脚本属于使用者文档的事实范围，路径为 `install.ps1`、`uninstall.ps1`，本报告只登记其产物目录。
+安装与卸载脚本属于使用者文档的事实范围，路径为 `install.ps1`、`install-llama.ps1`、`uninstall.ps1`，本报告只登记其产物目录。
 
 ## 3. 关键生命周期
 
@@ -48,9 +48,9 @@
 1. 宿主调用 `adapter.stream`，adapter 先调用 `broker.ensureForRequest(model)`。
 2. `config.enabled` 为 false 时直接返回 `LOCAL_LLM_DISABLED`，生命周期终止。
 3. `drawingDepth` 大于 0 时先执行 `waitDrawingDone`，轮询间隔 300 毫秒，等待上限为 `image.restoreTimeoutMs` 默认 120000 毫秒。
-4. `decide` 取候选模型。目标模型已加载且 id 相同时直接复用，不进入门控。
+4. `decide` 只取用户请求的那一个模型（没有兜底候选）。目标模型已加载且 id 相同时直接复用，不进入门控。
 5. `planForLoad` 采样显卡并计算可用显存，再按 `modelBudgetMb` 取上限。`context.auto` 为 false 或估算器不可用时走静态计划，`ctxTotal` 取 `model.ctx`，`totalMb` 取 `model.vramMb`。
-6. `judgeFits` 按第 4.1 节顺序判定。判定不通过且已加载其它模型时复用已加载模型；否则按 `vramMb` 升序尝试兜底模型。全部失败时累加 `stats.rejects` 并返回 `formatUnavailableMessage` 的文本。
+6. `judgeFits` 按第 4.1 节顺序判定，判定对象只有本次请求的那一个模型；换模型时把已加载模型的 `vramMb` 计入可回收显存。判定不通过时累加 `stats.rejects` 并返回 `formatUnavailableMessage` 的文本；插件不会改用清单里的其它模型，换模型由用户自己选。
 7. 判定通过后，目标与已加载模型不同时先执行 `server.stop({reason:'switch-model'})`，再执行 `server.start(target,{ctx:plan.ctxTotal})`。
 8. `server.start` 内依次校验二进制与模型文件，清理端口残留监听，按 `[true, false]` 顺序尝试 flash-attn，每 400 毫秒轮询 `/health`，上限为 `llama.startTimeoutMs` 默认 180000 毫秒。启动成功后校验端口占用进程号等于子进程号，不符时终止该进程并重试。
 9. 启动失败时 broker 返回 `LOCAL_LLM_LOAD_FAILED`，`lastError` 保留最后一次失败原因，`model` 保持为空，不产生残留子进程。
@@ -138,11 +138,32 @@
 
 ### 4.7 注册与下载判定
 
-`id` 必须匹配 `^[a-z0-9][a-z0-9._-]{0,47}$`。`role` 只允许 primary 与 fallback，缺省为 fallback。`ctx` 缺省取 `max(2048, 在位主模型 ctx 或 196608)`。`parallel` 缺省为 2 且最小为 1。`maxTokens` 缺省为 2048 且最小为 256。`thinking` 仅在显式为 true 时开启。`role=primary` 且与在位主模型不同时，原主模型降为 fallback。`remove` 拒绝未知 id（`MODEL_NOT_FOUND`）与最后一个模型（`LAST_MODEL`），`deleteFile` 缺省为 false。
+`id` 必须匹配 `^[a-z0-9][a-z0-9._-]{0,47}$`。模型条目**没有 `role`**：不再区分 primary / fallback，清单就是用户安装的模型列表，登记即追加，同 id 时按 id 覆盖。`ctx` 缺省取 `max(2048, 清单里第一个模型的 ctx 或 196608)`。`parallel` 缺省为 2 且最小为 1。`maxTokens` 缺省为 2048 且最小为 256。`thinking` 仅在显式为 true 时开启。`remove` 只拒绝未知 id（`MODEL_NOT_FOUND`），允许把清单删到 0 个，`deleteFile` 缺省为 false。
 
 ### 4.8 流结束与错误码
 
-`finish` 的原因映射为 `stop` 至 stop、`length` 至 max-tokens、`tool_calls` 与 `function_call` 至 tool-calls。错误码集合为 `LOCAL_LLM_DISABLED`、`LOCAL_LLM_UNKNOWN_MODEL`、`LOCAL_LLM_VRAM_LOW`、`LOCAL_LLM_GPU_BUSY`、`LOCAL_LLM_PLAN_FAILED`、`LOCAL_LLM_LOAD_FAILED`、`LOCAL_LLM_QUEUE_TIMEOUT`、`LOCAL_LLM_UNREACHABLE`、`LOCAL_LLM_HTTP_ERROR`、`LOCAL_LLM_EMPTY`、`LOCAL_LLM_STREAM_FAILED`、`LOCAL_LLM_DISPOSED`、`ABORTED`。`providerRetryPolicy` 返回 undefined，自定义错误码不在宿主重试白名单内，失败即终态。
+`finish` 的原因映射为 `stop` 至 stop、`length` 至 max-tokens、`tool_calls` 与 `function_call` 至 tool-calls。用户取消不再用 `error`，而是规范里的 `{kind:'aborted', failure:{code:'ABORTED'}}`。上游 HTTP 非 2xx 时按状态码分流：5xx 归 `SERVER`，4xx 归 `HTTP_<status>`。
+
+`failure.code` 必须是 `@deepseek-ai/dsh-llm` 的 `LLM_FAILURE_CODES` 之一。broker / gpu / 队列层的 `LOCAL_LLM_*` 是插件内部码（仍原样出现在 `/api/state` 的 `decision.error.code` 与 HTTP 错误体里），adapter 在出口处按 `FAILURE_CODE_MAP` 收窄后再交给宿主，未登记的私有码一律落到 `UNKNOWN`。对应关系：
+
+| 内部码 | `failure.code` |
+|---|---|
+| `LOCAL_LLM_DISABLED` | `INVALID_CONFIG` |
+| `LOCAL_LLM_UNKNOWN_MODEL` | `UNKNOWN_MODEL` |
+| `LOCAL_LLM_NO_MODELS` | `INVALID_CONFIG` |
+| `LOCAL_LLM_MODEL_REQUIRED` | `INVALID_CONFIG` |
+| `LOCAL_LLM_MODEL_FILE_MISSING` | `MODEL_UNSUPPORTED` |
+| `LOCAL_LLM_VRAM_LOW` | `MODEL_UNSUPPORTED` |
+| `LOCAL_LLM_GPU_BUSY` | `RATE_LIMIT` |
+| `LOCAL_LLM_PLAN_FAILED` | `INVALID_CONFIG` |
+| `LOCAL_LLM_LOAD_FAILED` | `SERVER` |
+| `LOCAL_LLM_QUEUE_TIMEOUT` | `TIMEOUT` |
+| `LOCAL_LLM_UNREACHABLE` | `TRANSPORT` |
+| `LOCAL_LLM_EMPTY` | `EMPTY_RESPONSE` |
+| `LOCAL_LLM_STREAM_FAILED` | `STREAM_CLOSED` |
+| `LOCAL_LLM_DISPOSED` | `REGISTRATION_DISPOSED` |
+
+`providerRetryPolicy` 仍返回 undefined，即沿用宿主默认策略：`TRANSPORT`、`TIMEOUT`、`SERVER`、`RATE_LIMIT`、`EMPTY_RESPONSE` 这些带 `retryChoice` 的码按退避重试，`MODEL_UNSUPPORTED`、`INVALID_CONFIG` 等终态码不重试。`usage` 在终态 `finish` 之前无条件发一次（本地服务没报用量时为 0/0）。`imageRequestTarget` 返回 `{width, height, maxImageBytes, imageTargetBytes}` 四字段，缺字段会让宿主的请求序列化拿到 undefined 预算。
 
 ## 5. 数据格式
 
@@ -154,17 +175,17 @@
 |---|---|---|
 | `enabled` | boolean | 缺省 true。 |
 | `broker.host` / `broker.port` | string / number | 缺省 127.0.0.1 / 18923。 |
-| `llama.host` / `llama.port` | string / number | 缺省 127.0.0.1 / 18924。 |
+| `llama.host` / `llama.port` | string / number | 缺省 127.0.0.1 / 18971。 |
 | `llama.bin` | string | 缺省 `RUNTIME_DIR/llama.cpp/llama-server.exe`。 |
 | `llama.fitBin` | string | 缺省 `RUNTIME_DIR/llama.cpp/llama-fit-params.exe`。 |
 | `llama.kvType` | string | 缺省 q8_0，关闭 flash-attn 时不生效。 |
 | `llama.extraArgs` | string[] | 缺省空数组，追加在参数末尾。 |
 | `llama.startTimeoutMs` / `llama.stopTimeoutMs` | number | 缺省 180000 / 15000。 |
+| `models` | array | 缺省空数组：插件不预置任何模型，条目只由用户安装（设置页候选列表或 `local_llm_register_model`）与移除产生。 |
 | `models[].id` | string | 必填，须匹配 `ID_PATTERN`。 |
-| `models[].role` | string | primary 或 fallback。 |
 | `models[].path` | string | GGUF 绝对路径。 |
 | `models[].weightsMb` | number | 权重体积。 |
-| `models[].vramMb` | number | 预计显存占用，用于门控与候选排序。 |
+| `models[].vramMb` | number | 预计显存占用，用于门控。 |
 | `models[].ctx` | number | 缺省 196608。 |
 | `models[].parallel` | number | 缺省 2，最小 1。 |
 | `models[].ngl` | number | 缺省 99。 |
@@ -192,7 +213,7 @@
 
 ### 5.2 状态响应
 
-GET `/dsh-local-llm/api/state` 返回 `broker.status()` 的字段并附加 `gpu`、`config`、`models`、`downloads`。`broker.status()` 的字段为：`enabled`、`server`、`active`、`queued`、`drawing`、`drawingSaved`、`idleUnloadAt`、`idleMs`、`decision`、`budget`、`stats`。`server` 字段为 `status`、`modelId`、`pid`、`ctx`、`loadMs`、`lastUsed`、`lastError`、`baseUrl`。`budget` 字段为 `vramBudgetMb`、`budgets`、`modelId`、`modelBudgetMb`、`reserveMb`、`ctxTotal`、`ctxSlot`。`stats` 字段为 `requests`、`fallbackUses`、`unloads`、`rejects`、`drawingYields`、`startedAt`。
+GET `/dsh-local-llm/api/state` 返回 `broker.status()` 的字段并附加 `gpu`、`config`、`models`、`downloads`。`broker.status()` 的字段为：`enabled`、`server`、`active`、`queued`、`drawing`、`drawingSaved`、`idleUnloadAt`、`idleMs`、`decision`、`budget`、`stats`。`server` 字段为 `status`、`modelId`、`pid`、`ctx`、`loadMs`、`lastUsed`、`lastError`、`baseUrl`。`budget` 字段为 `vramBudgetMb`、`budgets`、`modelId`、`modelBudgetMb`、`reserveMb`、`ctxTotal`、`ctxSlot`。`stats` 字段为 `requests`、`unloads`、`rejects`、`drawingYields`、`startedAt`。
 
 ### 5.3 下载任务
 
@@ -208,17 +229,17 @@ GET `/dsh-local-llm/api/state` 返回 `broker.status()` 的字段并附加 `gpu`
 
 ## 6. 扩展点
 
-### 6.1 新增一个默认模型
+### 6.1 新增一个模型候选（安装档位）
 
-改动 `lib/config.js` 的 `DEFAULT_CONFIG.models` 数组，为新增项提供唯一 `id`、`role`、`path`、`weightsMb`、`vramMb`、`ctx`、`parallel`。同时更新 `README.md` 的能力表与 `README.zh-CN.md` 的对应表格。
+插件出厂不预置模型，`lib/config.js` 的 `DEFAULT_CONFIG.models` 必须保持空数组；设置页可安装的档位来自 `lib/candidates.js` 的 `MODEL_CANDIDATES`（`candidatesFor` 生成候选列表，`candidateInstallSpec` / `candidateInstallPrompt` / `candidateFilePath` 生成安装参数与落盘路径，`candidateInstalled` 判断是否已装）。新增档位时在 `MODEL_CANDIDATES` 里给出唯一 `id`、文件名、`weightsMb`、`vramMb`、`ctx`、`parallel` 与下载源，并同步更新 `README.md` 的能力表与 `README.zh-CN.md` 的对应表格。
 
-回归清单：`node --test tests/rules.test.mjs` 验证深合并与按 id 覆盖；`node --test tests/plugin-api.test.mjs` 验证模型清单接口；`AGENT.md` 第 3 节的 `id` 约束保持不变。
+回归清单：`node --test tests/rules.test.mjs` 验证深合并与按 id 覆盖；`node --test tests/plugin-api.test.mjs` 验证模型清单接口与候选列表；`AGENT.md` 第 3 节的 `id` 约束保持不变。
 
 ### 6.2 新增一条门控规则
 
 改动 `lib/gpu.js` 的 `judgeFits`，把新规则插入第 4.1 节表格的对应顺序位，并为其定义新的错误码。改动 `lib/broker.js` 的 `evaluate` 仅在需要新的降级分支时修改。
 
-回归清单：`node --test tests/rules.test.mjs` 覆盖门控顺序与降级放行；`node --test tests/broker.test.mjs` 覆盖候选与兜底；`AGENT.md` 第 4 节与第 5 节、本文件第 4.1 节必须同时更新阈值与动作。
+回归清单：`node --test tests/rules.test.mjs` 覆盖门控顺序与降级放行；`node --test tests/broker.test.mjs` 覆盖显存不足时只报错、不换模型的路径；`AGENT.md` 第 4 节与第 5 节、本文件第 4.1 节必须同时更新阈值与动作。
 
 ### 6.3 新增一个工具
 
@@ -286,7 +307,7 @@ node tests-live/budget-live.mjs
 2. 单模型驻留。放弃了多模型并行驻留，代价是切换模型必须承担一次完整启动耗时。
 3. 静态计划兜底。放弃了估算失败时的精确上下文，代价是 `ctxTotal` 退回模型默认值，显存占用预估随之失去精度。
 4. 端口固定默认值。放弃了同机多实例并行，代价是第二个实例只能依赖 `config.json` 改端口，且 broker 端口占用时管理面静默降级为 null。
-5. 安装阶段复制而非下载。放弃了一键全新安装，代价是目标机器必须自备 `backend` 目录，缺失时只提示手工放置。
+5. 安装阶段下载 llama.cpp、不下载模型。放弃了完全离线的安装包，代价是首次安装依赖 GitHub Releases（约 770 MB），慢网需自备代理或 `-RuntimeSource`；模型仍由使用者选择后放入或注册。
 6. 状态只存内存。放弃了跨进程的状态文件，代价是 DSH 重启后 `stats` 归零，`config.js` 中声明的 `STATE_FILE` 未被使用。
 7. 设置页每 4000 毫秒轮询。放弃了服务端推送，代价是状态显示存在最多 4000 毫秒的延迟。
 8. 复核只做单轮远端调用。放弃了多轮审校与自动改写，代价是复核失败时原回答不带任何修正。

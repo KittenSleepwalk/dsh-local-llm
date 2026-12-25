@@ -1,7 +1,7 @@
 {
   "name": "@kittensleepwalk/dsh-local-llm",
-  "version": "0.4.2",
-  "description": "DSH 本地语言模型插件：启动本地 llama.cpp 服务并以 provider=local 接入；按显存/利用率规则做模型选择与兜底、显存预算反推上下文上限、空闲自动卸载、手动卸载、绘画让路、单模型多任务并发。全程不使用大语言模型做判断。",
+  "version": "0.6.0",
+  "description": "DSH 本地语言模型插件：输入框开关手动启动本地 llama.cpp 服务并以 provider=local 接入，DSH 启动只探针不自动拉起；按显存/利用率规则做模型选择与兜底、显存预算反推上下文上限、手动卸载、绘画让路、单模型多任务并发。全程不使用大语言模型做判断。",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
@@ -12,12 +12,14 @@
   },
   "files": [
     "lib",
+    "assets",
     "cordis.patch.yml",
     "README.md",
     "README.zh-CN.md",
     "SKILL.md",
     "LICENSE",
     "install.ps1",
+    "install-llama.ps1",
     "install.cmd",
     "uninstall.ps1",
     "uninstall.cmd"
@@ -49,7 +51,7 @@
   },
   "dsh": {
     "engines": {
-      "dsh": ">=0.2.0-rc.1"
+      "dsh": ">=0.3.0-rc.1"
     },
     "bundle": {
       "patch": "./cordis.patch.yml"

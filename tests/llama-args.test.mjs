@@ -5,10 +5,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { DEFAULT_CONFIG, mergeConfig } from '../lib/config.js'
 import { LlamaServer } from '../lib/llama.js'
+import { testConfig } from './fixtures.mjs'
 
-const config = mergeConfig(DEFAULT_CONFIG, {
+const config = testConfig({
   llama: { bin: 'Z:\\fake\\llama-server.exe', kvType: 'q8_0', port: 18999 }
 })
 const model = config.models[0]

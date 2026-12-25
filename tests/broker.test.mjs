@@ -9,8 +9,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-import { DEFAULT_CONFIG, mergeConfig } from '../lib/config.js'
+import { mergeConfig } from '../lib/config.js'
 import { LocalLlmBroker } from '../lib/broker.js'
+import { TEST_MODEL, makeModel, testConfig } from './fixtures.mjs'
 
 class FakeServer {
   constructor(model = null) {
@@ -60,12 +61,12 @@ class FakeServer {
   }
 }
 
-const fastIdle = mergeConfig(DEFAULT_CONFIG, {
+const fastIdle = testConfig({
   idle: { baseMs: 60, perGbMs: 0, minMs: 60, maxMs: 60 },
   image: { comfyVramMb: 999999 },
   // 测试不依赖真实显卡与真实 GGUF 探针：走静态计划，模型需求压到很小
   context: { auto: false },
-  models: DEFAULT_CONFIG.models.map((m) => ({ ...m, vramMb: 100, weightsMb: 100 }))
+  models: [{ ...TEST_MODEL, vramMb: 100, weightsMb: 100 }]
 })
 
 /** 假的显卡采样：空闲、显存充足，保证规则判定与真实机器无关 */
@@ -150,9 +151,9 @@ test('并发队列超时返回 LOCAL_LLM_QUEUE_TIMEOUT', async () => {
 test('绘画让路：显存不够 ComfyUI 时先卸语言模型，画完装回', async () => {
   const server = new FakeServer(fastIdle.models[0])
   const broker = makeBroker(server)
-  const ensureCalls = []
-  broker.ensureForRequest = async (id) => {
-    ensureCalls.push(id)
+  const startCalls = []
+  broker.startService = async (id) => {
+    startCalls.push(id)
     return { model: fastIdle.models[0] }
   }
 
@@ -164,7 +165,7 @@ test('绘画让路：显存不够 ComfyUI 时先卸语言模型，画完装回',
 
   const restored = await broker.finishDrawing()
   assert.equal(restored.restored, true)
-  assert.deepEqual(ensureCalls, [fastIdle.models[0].id])
+  assert.deepEqual(startCalls, [fastIdle.models[0].id])
   assert.equal(broker.status().drawing, false)
   await broker.dispose()
 })
@@ -192,9 +193,49 @@ test('未知模型直接报错，不会误加载', async () => {
   await broker.dispose()
 })
 
+test('没指定模型且已安装多个：ensureForRequest 报 MODEL_REQUIRED', async () => {
+  const second = makeModel({ id: 'spark-4b-iq4xs', name: 'Spark IQ4_XS' })
+  const config = testConfig({ models: [TEST_MODEL, second] })
+  const broker = makeBroker(new FakeServer(null), config)
+  const result = await broker.ensureForRequest(undefined)
+  assert.equal(result.error.code, 'LOCAL_LLM_MODEL_REQUIRED')
+  assert.match(result.error.message, /已安装 2 个模型/)
+  assert.match(result.error.message, new RegExp(TEST_MODEL.id))
+  assert.match(result.error.message, new RegExp(second.id))
+  assert.equal(result.error.models.length, 2)
+  assert.deepEqual(
+    result.error.models.map((item) => item.id).sort(),
+    [TEST_MODEL.id, second.id].sort()
+  )
+  await broker.dispose()
+})
+
+test('没指定模型且已安装多个：startService 报 MODEL_REQUIRED 并列出全部候选', async () => {
+  const second = makeModel({ id: 'spark-4b-iq4xs', name: 'Spark IQ4_XS' })
+  const config = testConfig({ models: [TEST_MODEL, second] })
+  const broker = makeBroker(new FakeServer(null), config)
+  const result = await broker.startService(undefined)
+  assert.equal(result.error.code, 'LOCAL_LLM_MODEL_REQUIRED')
+  assert.equal(result.error.models.length, 2)
+  assert.deepEqual(
+    result.error.models.map((item) => item.id).sort(),
+    [TEST_MODEL.id, second.id].sort()
+  )
+  await broker.dispose()
+})
+
+test('没指定模型且没有已安装模型：报 NO_MODELS', async () => {
+  const broker = makeBroker(new FakeServer(null), testConfig({ models: [] }))
+  const result = await broker.ensureForRequest(undefined)
+  assert.equal(result.error.code, 'LOCAL_LLM_NO_MODELS')
+  await broker.dispose()
+})
+
 test('绘画进行中：语言模型请求会等画完再处理', async () => {
   const server = new FakeServer(null)
   const broker = makeBroker(server)
+  // 这条只验证“等画完”的排队语义，用旧自动路径隔离手动开关门禁。
+  broker.manualStart = false
   broker.drawingDepth = 1
   const started = Date.now()
   const waiting = broker.ensureForRequest(fastIdle.models[0].id)

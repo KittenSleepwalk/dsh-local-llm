@@ -6,18 +6,19 @@ import path from 'node:path'
 import http from 'node:http'
 import crypto from 'node:crypto'
 
-import { resolveConfig } from '../lib/config.js'
 import { ModelRegistry } from '../lib/registry.js'
 import { LocalLlmAdapter } from '../lib/adapter.js'
+import { TEST_MODEL, makeModel, testConfig } from './fixtures.mjs'
 
 function tmpDir(tag) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `dsh-llm-${tag}-`))
 }
 
 function makeRegistry(options = {}) {
-  const config = resolveConfig({})
-  config.models = config.models.map((m) => ({ ...m, path: path.join(tmpDir('m'), `${m.id}.gguf`) }))
-  for (const model of config.models) fs.writeFileSync(model.path, 'GGUF')
+  // 新语义没有内置模型；放两个真实存在的夹具模型（remove 用例要删到只剩一个再删到 0）
+  const config = testConfig({
+    models: [TEST_MODEL, makeModel({ id: 'spark-4b-iq4xs', name: 'Spark IQ4_XS' })]
+  })
   const saved = []
   const registry = new ModelRegistry(config, {
     modelsDir: options.modelsDir,
@@ -65,19 +66,24 @@ test('注册本机已存在的 .gguf：写进内存清单与配置，模型列�
   assert.ok(saved[0].models.some((m) => m.id === 'tiny-q4'))
   assert.equal(saved[0].models.length, config.models.length)
 
-  const adapter = new LocalLlmAdapter(config, { plans: new Map(), server: {} })
+  const adapter = new LocalLlmAdapter(config, { plans: new Map(), server: { ready: true } })
   const models = await adapter.listModels()
   assert.ok(models.some((m) => m.id === 'tiny-q4'))
 })
 
-test('role=primary 会把原主模型降为兜底，并排在第一位', async () => {
+test('注册新模型只是追加到末尾：不给别的模型改 role，也不重排', async () => {
   const { config, registry } = makeRegistry()
   const file = path.join(tmpDir('src'), 'big.gguf')
   fs.writeFileSync(file, Buffer.alloc(1024 * 1024, 1))
-  const before = config.models[0].id
+  const before = config.models.map((m) => m.id)
+  // 旧调用方可能还带 role：新语义直接忽略，不会写进清单
   await registry.register({ source: file, id: 'new-primary', role: 'primary' })
-  assert.equal(config.models[0].id, 'new-primary')
-  assert.equal(config.models.find((m) => m.id === before).role, 'fallback')
+  assert.deepEqual(
+    config.models.slice(0, before.length).map((m) => m.id),
+    before
+  )
+  assert.equal(config.models.at(-1).id, 'new-primary')
+  assert.equal(config.models.every((m) => !('role' in m)), true)
 })
 
 test('HTTP 下载：跟随重定向、校验字节数、注册并写入清单', async () => {
@@ -222,6 +228,40 @@ test('取消下载：状态变 cancelled，不再注册', async () => {
   }
 })
 
+test('sources 顺序回退：官方源失败自动换镜像并完成注册', async () => {
+  const payload = Buffer.alloc(32 * 1024, 6)
+  const bad = await serve((req, res) => {
+    res.writeHead(503, { 'content-length': 0 })
+    res.end()
+  })
+  const good = await serve((req, res) => {
+    res.writeHead(200, { 'content-length': payload.length })
+    res.end(payload)
+  })
+  try {
+    const modelsDir = tmpDir('mirror')
+    const { config, registry } = makeRegistry({ modelsDir })
+    const started = await registry.register({
+      sources: [
+        `http://127.0.0.1:${bad.port}/spark.gguf`,
+        `http://127.0.0.1:${good.port}/spark.gguf`
+      ],
+      id: 'mirror-model',
+      name: 'Mirror Model'
+    })
+    const done = await waitFor(() => {
+      const task = registry.task(started.task.taskId)
+      return task && task.state === 'done' ? task : null
+    })
+    assert.match(done.source, new RegExp(String(good.port)))
+    assert.deepEqual(fs.readFileSync(path.join(modelsDir, 'spark.gguf')), payload)
+    assert.ok(config.models.some((m) => m.id === 'mirror-model'))
+  } finally {
+    bad.server.close()
+    good.server.close()
+  }
+})
+
 test('同 id 已存在时默认拒绝，overwrite 才允许', async () => {
   const { registry } = makeRegistry()
   const file = path.join(tmpDir('dup'), 'dup.gguf')
@@ -242,13 +282,18 @@ test('remove 把模型从清单里移除并持久化，文件默认保留', () =
   assert.equal(saved.at(-1).models.length, 1)
 })
 
-test('remove 带 deleteFile 会删掉 GGUF；最后一个模型与未知 id 被拒绝', () => {
-  const { config, registry } = makeRegistry()
+test('remove 带 deleteFile 会删掉 GGUF；允许删到 0 个，未知 id 仍被拒绝', () => {
+  const { config, registry, saved } = makeRegistry()
   const target = config.models[1]
+  fs.writeFileSync(target.path, 'GGUF') // 夹具是空文件，写点内容以便断言删除字节数
   const result = registry.remove(target.id, { deleteFile: true })
   assert.ok(result.deletedBytes > 0)
   assert.equal(fs.existsSync(target.path), false)
 
-  assert.throws(() => registry.remove(config.models[0].id), /至少要保留一个/)
+  // 新语义允许删到 0 个模型：清单清空并持久化成功
+  const last = registry.remove(config.models[0].id)
+  assert.equal(last.removed, TEST_MODEL.id)
+  assert.equal(config.models.length, 0)
+  assert.equal(saved.at(-1).models.length, 0)
   assert.throws(() => registry.remove('nope'), /未知的本地模型/)
 })
